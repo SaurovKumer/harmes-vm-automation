@@ -27,6 +27,7 @@ The current runtime is **Cloudflare-based**. GitHub is used mainly for source co
 - Show recent Azure costs
 - Show an **estimated Azure for Students balance**
 - Cloudflare scheduler runs every minute
+- Telegram alert if the scheduler itself fails (at most once an hour)
 - Dashboard variables are preserved across deploys with `keep_vars = true`
 
 ---
@@ -76,7 +77,7 @@ Cloudflare Worker
    |      - VM status
    |      - start
    |      - deallocate
-   |      - VM/resource-group tags
+   |      - VM tags (state is stored on the VM resource)
    |
    +--> Azure Cost Management
    |      - recent costs
@@ -105,13 +106,15 @@ GitHub stores the source code. Cloudflare Git integration automatically deploys 
 README.md
 src/
 └── index.js
+test/
+└── index.test.mjs
 wrangler.toml
 ```
 
 Current `wrangler.toml` contains:
 
 ```toml
-name = "vm-hermes-controller"
+name = "harmes-vm-automation"
 main = "src/index.js"
 compatibility_date = "2026-10-01"
 workers_dev = true
@@ -315,6 +318,7 @@ Add the following.
 | `TELEGRAM_WEBHOOK_SECRET` | **Secret** | Create it yourself |
 | `AZURE_CREDIT_START_DATE` | Text | Date your Azure for Students credit started, format `YYYY-MM-DD` |
 | `AZURE_INITIAL_CREDIT` | Text, optional | Initial student credit, default is `100` |
+| `TELEGRAM_OWNER_ID` | Text, optional | Your own Telegram user ID. Needed only if `TELEGRAM_CHAT_ID` is a group: then only this user can control the VM. In a private chat it is not needed. |
 
 The resource group and VM name are currently already defined in `wrangler.toml`:
 
@@ -627,7 +631,7 @@ AZURE_INITIAL_CREDIT=100
 
 If `AZURE_INITIAL_CREDIT` is not set, the Worker uses `100`.
 
-The Worker first tries to query cost for the entire Azure subscription. If subscription-wide cost is unavailable, it falls back to the configured resource group and clearly warns that the estimate may exclude costs from other resources.
+The Worker first tries to query cost for the entire Azure subscription. If the service principal has no permission for the whole subscription (HTTP 403), it falls back to the configured resource group and clearly warns that the estimate may exclude costs from other resources. Any other error (for example throttling) is shown as an error instead, so the balance is never overstated.
 
 Azure Cost Management does not accept a custom query period longer than one year in a single request. The Worker automatically splits longer credit periods into smaller chunks.
 
@@ -689,6 +693,10 @@ or:
 
 The time is interpreted in Bangladesh time.
 
+Auto-start is off until you set a time with `/autostart HH:MM`. If the VM is recreated or its tags are removed, auto-start stays off until you set it again.
+
+If you set the time to the current minute, the VM still starts today.
+
 Disable:
 
 ```text
@@ -741,6 +749,18 @@ Cloudflare Worker + Telegram webhook + Azure API
 ```
 
 The active runtime is Cloudflare Worker + Telegram webhook + Azure API; GitHub is used only for source control and Cloudflare deployment.
+
+---
+
+# Tests
+
+The tests run the Worker with Azure and Telegram mocked out, so they need no secrets:
+
+```text
+node --test
+```
+
+Node.js 22 or newer is needed.
 
 ---
 
