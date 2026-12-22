@@ -1,4 +1,8 @@
 let tokenCache = { token: null, expiresAt: 0 };
+const schedulerAlertState = { lastAlertEpoch: 0 };
+
+const SCHEDULER_ALERT_INTERVAL_SECONDS = 60 * 60;
+const DEALLOC_GRACE_SECONDS = 5 * 60;
 
 const ARM = "https://management.azure.com";
 const COMPUTE_API = "2025-04-01";
@@ -241,7 +245,8 @@ function warningKeyboard(deadline) {
 }
 
 async function sendWarning(env, deadline) {
-  await mergeTags(env, { WarningForEpoch: deadline });
+  // Send first, then record it. If Telegram fails, the next scheduler run
+  // tries again instead of silently skipping the warning and its buttons.
   await sendMessage(
     env,
     `⚠️ ${env.VM_NAME} will be DEALLOCATED in about 5 minutes.\n` +
@@ -249,6 +254,7 @@ async function sendWarning(env, deadline) {
       "No response = automatic DEALLOCATION.",
     warningKeyboard(deadline)
   );
+  await mergeTags(env, { WarningForEpoch: deadline });
 }
 
 async function statusMessage(env) {
@@ -329,7 +335,8 @@ async function requestDeallocate(env, source = "Telegram") {
     RunUntilEpoch: 0,
     RunUntilLocal: "none",
     WarningForEpoch: 0,
-    LastPowerState: "deallocating"
+    LastPowerState: "deallocating",
+    DeallocRequestedEpoch: epochNow()
   });
 
   return `🛑 ${source} DEALLOCATION request accepted for ${env.VM_NAME}.`;
@@ -359,12 +366,20 @@ async function extendRuntime(env, minutes) {
   );
 }
 
+// In a private chat the sender's id equals the chat id. If the bot is used
+// in a group, set TELEGRAM_OWNER_ID so only the owner can control the VM.
+function isOwner(env, fromId) {
+  const owner = String(env.TELEGRAM_OWNER_ID || env.TELEGRAM_CHAT_ID || "");
+  return Boolean(owner) && String(fromId ?? "") === owner;
+}
+
 async function handleTelegramUpdate(update, env) {
   try {
     const callback = update?.callback_query;
     if (callback) {
       const chatId = String(callback?.message?.chat?.id || "");
       if (chatId !== String(env.TELEGRAM_CHAT_ID)) return;
+      if (!isOwner(env, callback?.from?.id)) return;
 
       const callbackId = callback.id;
       const raw = String(callback.data || "");
@@ -412,6 +427,7 @@ async function handleTelegramUpdate(update, env) {
 
     const chatId = String(msg?.chat?.id || "");
     if (chatId !== String(env.TELEGRAM_CHAT_ID)) return;
+    if (!isOwner(env, msg?.from?.id)) return;
 
     const rawText = String(msg.text || "").trim();
     if (!rawText) return;
@@ -515,7 +531,8 @@ async function handleAutoStartCommand(env, rawText) {
   }
 
   const now = dhakaNowParts();
-  const lastDate = value <= now.hhmm ? now.date : "pending";
+  // Same minute as now still counts as today, so the scheduler starts it.
+  const lastDate = value < now.hhmm ? now.date : "pending";
 
   await mergeTags(env, {
     AutoStartEnabled: "true",
@@ -536,19 +553,13 @@ async function runScheduler(env) {
     const nowEpoch = epochNow();
     const local = dhakaNowParts();
 
-    if (!tags.AutoStartTime) {
-      const baselineLast = local.hhmm >= "06:00" ? local.date : "pending";
-      await mergeTags(env, {
-        AutoStartEnabled: "true",
-        AutoStartTime: "06:00",
-        AutoStartLastDate: baselineLast
-      });
-      tags = await getTags(env);
-    }
-
     let state = await getPowerState(env);
-    const autoEnabled = String(tags.AutoStartEnabled ?? "true").toLowerCase() === "true";
-    const autoTime = String(tags.AutoStartTime || "06:00");
+    // Auto-start runs only after it was turned on with /autostart HH:MM.
+    // A missing tag (new VM, wiped tags) must not start the VM by itself.
+    const autoTime = String(tags.AutoStartTime || "");
+    const autoEnabled =
+      Boolean(autoTime) &&
+      String(tags.AutoStartEnabled ?? "false").toLowerCase() === "true";
     const autoLastDate = String(tags.AutoStartLastDate || "");
 
     if (
@@ -587,6 +598,15 @@ async function runScheduler(env) {
     let deadline = intTag(tags.RunUntilEpoch);
 
     if (state.code === "running") {
+      // Azure can keep reporting "running" for a short while after a
+      // deallocate request. Don't mistake that for a manual start.
+      if (
+        lastState === "deallocating" &&
+        nowEpoch - intTag(tags.DeallocRequestedEpoch) < DEALLOC_GRACE_SECONDS
+      ) {
+        return;
+      }
+
       if (lastState === "starting") {
         await mergeTags(env, { LastPowerState: "running" });
       } else if (lastState !== "running") {
@@ -631,7 +651,8 @@ async function runScheduler(env) {
           RunUntilEpoch: 0,
           RunUntilLocal: "none",
           WarningForEpoch: 0,
-          LastPowerState: "deallocating"
+          LastPowerState: "deallocating",
+          DeallocRequestedEpoch: epochNow()
         });
 
         await sendMessage(
@@ -660,7 +681,8 @@ async function runScheduler(env) {
         RunUntilEpoch: 0,
         RunUntilLocal: "none",
         WarningForEpoch: 0,
-        LastPowerState: "deallocating"
+        LastPowerState: "deallocating",
+        DeallocRequestedEpoch: epochNow()
       });
       return;
     }
@@ -693,7 +715,53 @@ async function runScheduler(env) {
     }
   } catch (err) {
     console.log("Scheduler error", err?.stack || String(err));
+    await alertSchedulerError(env, err);
   }
+}
+
+// Tell the owner when the scheduler fails (expired Azure secret, failed
+// start or deallocate). Otherwise a VM can keep running and use credit
+// without anyone noticing. At most one alert per hour.
+async function alertSchedulerError(env, err) {
+  const now = epochNow();
+
+  // The Worker may run in a fresh instance, and Azure tags may be the very
+  // thing that is failing, so try memory first, then tags, then a clock gate.
+  let lastAlert = schedulerAlertState.lastAlertEpoch;
+  let tagsReadable = false;
+
+  if (!lastAlert) {
+    try {
+      const tags = await getTags(env);
+      lastAlert = intTag(tags.SchedulerAlertEpoch);
+      tagsReadable = true;
+    } catch {}
+  }
+
+  if (lastAlert && now - lastAlert < SCHEDULER_ALERT_INTERVAL_SECONDS) return;
+  if (!lastAlert && !tagsReadable && new Date(now * 1000).getUTCMinutes() !== 0) {
+    // No memory of the last alert and no tags: send only at the top of the
+    // hour, so a long outage still alerts about once an hour.
+    return;
+  }
+
+  try {
+    await sendMessage(
+      env,
+      `❗ ${env.VM_NAME}: the automatic scheduler hit an error.\n` +
+        "Auto-start and the safety auto-deallocation may not be working. " +
+        "Check the VM in the Azure Portal.\n\n" +
+        `Error: ${shortError(err)}`
+    );
+  } catch (sendErr) {
+    console.log("Scheduler alert error", String(sendErr));
+    return;
+  }
+
+  schedulerAlertState.lastAlertEpoch = now;
+  try {
+    await mergeTags(env, { SchedulerAlertEpoch: now });
+  } catch {}
 }
 
 async function queryCostWithRetry(env, url, body, maxAttempts = 4) {
@@ -746,9 +814,11 @@ async function queryCostWithRetry(env, url, body, maxAttempts = 4) {
           ? "Azure Cost Management is temporarily unavailable. Please try again shortly."
           : "";
 
-    throw new Error(
+    const error = new Error(
       `Azure Cost Management ${res.status}: ${safeText(data)}${hint ? " " + hint : ""}`
     );
+    error.status = res.status;
+    throw error;
   }
 
   throw new Error("Azure Cost Management query failed after retries.");
@@ -967,6 +1037,17 @@ async function balanceMessage(env) {
       creditStartDate
     );
   } catch (subscriptionErr) {
+    // Only a permission error means "no access to the whole subscription".
+    // Throttling or an outage must not quietly shrink the scope, because the
+    // resource-group total is lower and would overstate the remaining credit.
+    if (subscriptionErr?.status !== 403) {
+      return (
+        "💳 Azure for Students — estimated balance\n" +
+        "❌ Cost data could not be read, so an estimate cannot be calculated.\n" +
+        `Error: ${shortError(subscriptionErr)}`
+      );
+    }
+
     try {
       result = await queryTotalCostForScope(
         env,
@@ -1120,9 +1201,11 @@ function dhakaParts(date) {
 }
 
 function autoStartText(tags) {
-  const enabled = String(tags.AutoStartEnabled ?? "true").toLowerCase() === "true";
+  const time = String(tags.AutoStartTime || "");
+  const enabled =
+    Boolean(time) && String(tags.AutoStartEnabled ?? "false").toLowerCase() === "true";
   if (!enabled) return "OFF";
-  return formatHhmm12(String(tags.AutoStartTime || "06:00"));
+  return formatHhmm12(time);
 }
 
 function formatHhmm12(hhmm) {
